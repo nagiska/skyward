@@ -111,8 +111,10 @@ merged, super and the logical partitions in it are not flashed.
 On the Xiaomi 15, the screen, touch, WLAN and data decryption with the
 screen-lock credential are verified on the phone. The install/OTA path carries
 the fixes listed in the
-[dada release](https://github.com/nagiska/skyward/releases/tag/dada-OS4.0.4.0-20261119);
-its end-to-end verification is in progress, and dual boot is not tried yet.
+[dada release](https://github.com/nagiska/skyward/releases/tag/dada-OS4.0.4.0-20261119),
+and is verified end to end on the phone: an OTA package installs, the phone
+boots into the updated system, and Skyward is kept across the update.
+Dual boot is not tried yet.
 The dada work is built on upstream main and reported in that release.
 
 ### 🚧 Under construction

@@ -95,7 +95,7 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 
 小米 15 上，屏幕、触摸、WLAN 和用锁屏密码解密 data 已在真机验证。安装/OTA
 链路带有 [dada 发布](https://github.com/nagiska/skyward/releases/tag/dada-OS4.0.4.0-20261119)
-中列出的修复，端到端验证进行中；双系统尚未尝试。dada 适配基于上游 main
+中列出的修复，端到端真机验证已通过：OTA 包安装成功、重启进入更新后的系统、更新后 Skyward 保留。双系统尚未尝试。dada 适配基于上游 main
 构建，详情见该发布。
 
 ### 🚧 施工中
