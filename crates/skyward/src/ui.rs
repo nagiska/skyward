@@ -40,6 +40,7 @@ use skyward_ui::app::{
     RenameRefused, Screen, Shot, SkywardEnd, SkywardStage, Target, UsbDrive, UsbLink, Wipe, DATA_OPENING, DATA_PARTITION, DOWNLOADS,
     INSTALL_UNFINISHED, USB_DRIVE,
 };
+use skyward_ui::fmt::TimeZone;
 use skyward_ui::settings::Keeper;
 use skyward_ui::surface::kms::KmsSurface;
 use skyward_ui::{Canvas, Fonts, Lang, Surface};
@@ -189,18 +190,31 @@ fn power(target: Target) -> Result<()> {
     })
 }
 
+/// Put the radio away before the recovery stops.
+///
+/// The WLAN's thread is told to end, and it ends by setting the switch the
+/// start set back, letting the chip go of its firmware, and taking the driver
+/// out of the kernel. A chip left running is one the system's own driver finds
+/// already up as it boots and will not start cold: no interface appears, the
+/// WLAN stays dead until the phone loses its power.
+fn put_radio_away(wlan: &mut Option<wlan::Worker>) {
+    if let Some(worker) = wlan.take() {
+        worker.stop();
+    }
+}
+
 /// File transfer: the service offering internal storage to a computer over
-/// USB, whether it offers the storage now, and the zone, by its place in
-/// the settings, it tells the times of files in.
+/// USB, whether it offers the storage now, and the zone it tells the times
+/// of files in.
 struct Transfer {
     service: skyward_mtp::Service,
     offered: bool,
-    zone: usize,
+    zone: TimeZone,
 }
 
 impl Transfer {
     /// Serve file transfer; the port offers it from when it next rests.
-    fn start(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo, zone: usize) -> Result<Transfer> {
+    fn start(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo, zone: &TimeZone) -> Result<Transfer> {
         let device = skyward_mtp::Device {
             manufacturer: cfg.device.brand.clone(),
             model: info.model.clone(),
@@ -209,9 +223,9 @@ impl Transfer {
             name: info.model.clone(),
             battery: Box::new(|| skyward_info::battery_now().ok().flatten().map(|b| b.level)),
         };
-        let service = skyward_mtp::Service::start(device, skyward_ui::fmt::rules(zone).clone())?;
+        let service = skyward_mtp::Service::start(device, zone.clone())?;
         skyward_sys::usb::set_mtp(true);
-        Ok(Transfer { service, offered: false, zone })
+        Ok(Transfer { service, offered: false, zone: zone.clone() })
     }
 
     /// Offer internal storage, named for the computer in `lang`, or take it
@@ -360,7 +374,7 @@ fn in_place(place: Place, path: &str) -> PathBuf {
 /// what update_engine wrote while it last installed an update and what the
 /// last install script wrote, and the kernel's. Each file is owned as a
 /// copy into the folder would be. Gives the folder.
-fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: usize) -> Result<PathBuf> {
+fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: &TimeZone) -> Result<PathBuf> {
     let there = into.ancestors().find(|p| p.exists()).context("the root is always there")?;
     let ownership = ownership(there)?;
     let folder = into.join(skyward_ui::fmt::stamp(unix_now()?, zone));
@@ -391,7 +405,7 @@ fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: usize) -> Result
 /// taken: into the gallery's screenshots where internal storage is open, as
 /// `storage` says, and otherwise into the recovery's own memory until it
 /// opens. Each is made as the system makes what it saves there.
-fn save_screenshot(frame: &Canvas, storage: bool, zone: usize) -> Result<Shot> {
+fn save_screenshot(frame: &Canvas, storage: bool, zone: &TimeZone) -> Result<Shot> {
     let (folder, shot) = match storage {
         true => (Path::new(skyward_crypto::data::SDCARD).join(SCREENSHOTS), Shot::Album),
         false => (PathBuf::from(HELD_SCREENSHOTS), Shot::Held),
@@ -516,7 +530,7 @@ fn backup_end(end: backup::End) -> BackupEnd {
             backup::Refusal::Update(state) => BackupRefusal::Update(state),
             backup::Refusal::OtherPhone(device) => BackupRefusal::OtherPhone(device),
             backup::Refusal::Resized(name) => BackupRefusal::Resized(name),
-            backup::Refusal::DataReset => BackupRefusal::DataReset,
+            backup::Refusal::OlderAndroid { was, now } => BackupRefusal::OlderAndroid { was, now },
         }),
         backup::End::Failed(why) => BackupEnd::Failed(why),
     }
@@ -841,9 +855,29 @@ fn answer(request: Request, fastboot: bool) -> Vec<Effect> {
     }
 }
 
-/// The time of day for the status bar, in the zone the settings chose.
-fn clock(zone: usize) -> Result<String> {
-    Ok(skyward_ui::fmt::clock(unix_now()?, zone))
+/// Tell the pages which time zone the installed system is set to, where
+/// one is named: `kept`, the one init keeps in the data partition, and
+/// else the one the system is built to start in. A name the recovery
+/// carries no rules for goes to the kernel log, and the clock stays in the
+/// zone it keeps.
+fn follow_system_zone(app: &mut App, kept: Option<&str>, info: &skyward_info::DeviceInfo) -> Result<()> {
+    let Some(name) = kept.or(info.time_zone.as_deref()) else { return Ok(()) };
+    match app.set_system_zone(name) {
+        Ok(()) => skyward_sys::kmsg(&format!("the installed system keeps the time zone {name}")),
+        Err(e) => skyward_sys::kmsg(&format!("the installed system's time zone is not followed: {e:#}")),
+    }
+}
+
+/// The time zone init keeps in the data partition, once that is mounted.
+/// One that cannot be read goes to the kernel log, and counts as none.
+fn kept_time_zone() -> Result<Option<String>> {
+    match skyward_info::kept_time_zone(Path::new(skyward_crypto::data::MOUNT)) {
+        Ok(zone) => Ok(zone),
+        Err(e) => {
+            skyward_sys::kmsg(&format!("the time zone the installed system keeps was not read: {e:#}"))?;
+            Ok(None)
+        }
+    }
 }
 
 /// Tell the kernel log how the data partition was mounted, where opening
@@ -1006,12 +1040,42 @@ fn detach(services: Vec<Service>) -> Detach {
     })
 }
 
+/// The names of the links in `dir` that begin with `recovery`, sorted:
+/// what the phone's table calls the partition or partitions Skyward is
+/// kept in, said in the kernel log so that a start which offers no
+/// keeping can be told apart from one that holds no recovery at all.
+fn recovery_links(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("recovery"))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
 /// What an install does besides installing, as the install page's switches
 /// are set: puts Skyward back into the recovery partitions it writes over,
 /// on a phone that has them, and checks a zip's signature before its
 /// install script runs.
 fn install_options(app: &App) -> Options {
-    Options { keep: app.state.keep_recovery && app.state.recovery_partitions, signed: app.state.check_signature }
+    // The switch alone decides. Whether the phone has recovery partitions to
+    // keep Skyward in is the install's own to find, from the partitions
+    // themselves, and it says in the kernel log what it found; a check here
+    // could only turn the switch off without a word, as it did whenever the
+    // links this page looks for were not the ones the phone has.
+    let keep = app.state.keep_recovery;
+    let _ = skyward_sys::kmsg(&format!(
+        "install: keeping Skyward is {}, as its switch is {}; the recovery partitions of both slots are {} and the install finds them itself",
+        if keep { "asked for" } else { "not asked for" },
+        if app.state.keep_recovery { "on" } else { "off" },
+        if app.state.recovery_partitions { "there" } else { "not both there" }
+    ));
+    Options { keep, signed: app.state.check_signature }
 }
 
 /// How often the WLAN page scans while it shows.
@@ -1291,6 +1355,14 @@ impl<'a> Pages<'a> {
             if app.state.language_chosen { "the language chosen" } else { "with none chosen" },
             locale.unwrap_or("none")
         ))?;
+        // The clock follows the time zone the installed system was last
+        // seen set to, or else the one it is built to start in, until the
+        // data partition opens and tells which it is set to now. A phone
+        // with no system names none, and keeps the zone chosen.
+        if app.state.system_zone.is_none() {
+            follow_system_zone(&mut app, None, &info)?;
+        }
+        app.set_now(unix_now()?);
         // The home page tells of a restart into the slot the system does not
         // run from now: an update or a switch left for the next boot.
         if info.slot.is_some() {
@@ -1307,7 +1379,7 @@ impl<'a> Pages<'a> {
         let port_at = Instant::now();
         let mut transfer: Option<Transfer> = None;
         if app.state.file_transfer {
-            match Transfer::start(cfg, &info, app.state.time_zone) {
+            match Transfer::start(cfg, &info, app.state.zone()) {
                 Ok(t) => transfer = Some(t),
                 Err(e) => {
                     skyward_sys::kmsg(&format!("file transfer did not start: {e:#}"))?;
@@ -1340,8 +1412,19 @@ impl<'a> Pages<'a> {
         // partitions in both slots, which a switch writes.
         let by_name = Path::new(skyward_block::BY_NAME);
         let both = |base: &str| -> Result<bool> { Ok(by_name.join(format!("{base}_a")).try_exists()? && by_name.join(format!("{base}_b")).try_exists()?) };
-        app.state.recovery_partitions = both("recovery")?;
+        // What the links say, so that the kernel log tells a phone whose
+        // recovery partitions are both there from one whose links are not
+        // slotted, and every link named recovery is named, not guessed at.
+        let slotted = both("recovery")?;
+        let links = recovery_links(by_name);
+        let _ = skyward_sys::kmsg(&format!(
+            "the recovery partitions of both slots are {}; the links named recovery in {}: {links:?}",
+            if slotted { "there" } else { "not both there" },
+            by_name.display()
+        ));
+        app.state.recovery_partitions = slotted;
         app.state.dual_boot = app.state.recovery_partitions && both("boot")? && both("init_boot")?;
+        let _ = skyward_sys::kmsg(&format!("a second system is {} on this phone", if app.state.dual_boot { "held" } else { "not held" }));
         // The second system's work; the systems are read at once, for the home
         // page to name the one that starts, once a switch cut off before is
         // finished.
@@ -1558,6 +1641,7 @@ impl<'a> Pages<'a> {
         let now = monotonic_ms();
         if self.leave_at.is_some_and(|at| now >= at) {
             self.leave_at = None;
+            put_radio_away(&mut self.wlan);
             power(self.leave)?;
         }
         if !self.touch_known && self.started.elapsed() >= TOUCH_WAIT {
@@ -1623,7 +1707,9 @@ impl<'a> Pages<'a> {
                 other => unreachable!("time passing asks for nothing but the motor, not {other:?}"),
             }
         }
-        let time = clock(self.app.state.time_zone)?;
+        let unix = unix_now()?;
+        self.app.set_now(unix);
+        let time = skyward_ui::fmt::clock(unix, self.app.state.zone());
         if time != self.shown_clock {
             self.shown_clock = time;
             self.app.redraw();
@@ -1931,6 +2017,7 @@ impl Pages<'_> {
                     if again {
                         bcb::write(&self.misc, &bcb::Bcb { command: "boot-rescue".into(), args: Vec::new() })?;
                     }
+                    put_radio_away(&mut self.wlan);
                     power(target)?;
                 }
             }
@@ -1968,6 +2055,7 @@ impl Pages<'_> {
                     }
                     self.closed = opening.closed;
                     show_closed(&mut self.app, &self.closed)?;
+                    follow_system_zone(&mut self.app, kept_time_zone()?.as_deref(), &self.info)?;
                 }
                 wipe::Event::Ended(outcome) => {
                     let said = outcome.as_ref().map_or_else(wipe::said, |_| "done".to_string());
@@ -2164,6 +2252,7 @@ impl Pages<'_> {
                     }
                     self.switch_asked = false;
                     self.switched = true;
+                    put_radio_away(&mut self.wlan);
                     power(Target::System)?;
                 }
                 systems::Event::Failed(why) => {
@@ -2334,6 +2423,7 @@ impl Pages<'_> {
                 }
                 self.closed = opening.closed;
                 show_closed(&mut self.app, &self.closed)?;
+                follow_system_zone(&mut self.app, kept_time_zone()?.as_deref(), &self.info)?;
             }
             decrypt::Ended::Opened(Err(why)) => {
                 skyward_sys::kmsg(&format!("the data partition stays closed: {why}"))?;
@@ -2407,9 +2497,9 @@ impl Pages<'_> {
             Some(t) => {
                 let offer = self.app.state.data.storage_open() && self.eraser.is_none() && self.installer.is_none();
                 t.offer(offer, self.app.state.lang).and_then(|()| {
-                    if t.zone != self.app.state.time_zone {
-                        t.service.set_zone(skyward_ui::fmt::rules(self.app.state.time_zone).clone())?;
-                        t.zone = self.app.state.time_zone;
+                    if &t.zone != self.app.state.zone() {
+                        t.zone = self.app.state.zone().clone();
+                        t.service.set_zone(t.zone.clone())?;
                     }
                     Ok(())
                 })
@@ -2480,6 +2570,10 @@ impl Pages<'_> {
             // still kept in misc asked.
             Effect::Reboot(target) => {
                 self.done_with_request()?;
+                // The radio goes away before the phone does: a chip left
+                // running is one the system's own driver finds already up as
+                // it boots and will not start cold.
+                put_radio_away(&mut self.wlan);
                 power(target)?
             }
             Effect::Dismiss => self.done_with_request()?,
@@ -2502,7 +2596,7 @@ impl Pages<'_> {
             // saved; one that cannot be is the page's to report.
             Effect::Screenshot { storage } => {
                 let t0 = Instant::now();
-                let saved = save_screenshot(&self.screen, storage, self.app.state.time_zone).map_err(|e| format!("{e:#}"));
+                let saved = save_screenshot(&self.screen, storage, self.app.state.zone()).map_err(|e| format!("{e:#}"));
                 eprintln!("screenshot {saved:?} in {} ms", t0.elapsed().as_millis());
                 self.app.screenshot_saved(saved, now);
             }
@@ -2522,9 +2616,9 @@ impl Pages<'_> {
                     self.installer = Some(Installer::open(PathBuf::from(path), detach(self.programs.to_vec()), install_options(&self.app))?);
                 }
             }
-            Effect::Flash { partition, pick } => {
+            Effect::Flash { partition, place, pick } => {
                 let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-                self.installer.as_ref().context("no installer holds an image")?.flash(partition, pick.slots(slot));
+                self.installer.as_ref().context("no installer holds an image")?.flash(partition, pick.slots(place, slot));
             }
             Effect::Cancel => self.cancel_install(now)?,
             Effect::ReadMounts => self.app.set_mounts(self.mounts()),
@@ -2636,7 +2730,7 @@ impl Pages<'_> {
                     true => Path::new(skyward_crypto::data::SDCARD).join(STORAGE_LOGS),
                     false => PathBuf::from(TMP_LOGS),
                 };
-                match export_logs(recovery, kernel, &into, self.app.state.time_zone) {
+                match export_logs(recovery, kernel, &into, self.app.state.zone()) {
                     Ok(folder) => self.app.report(&skyward_ui::fmt::exported(self.app.state.lang, &folder.display().to_string()), now),
                     Err(e) => self.app.report(&skyward_ui::fmt::export_failed(self.app.state.lang, &format!("{e:#}")), now),
                 }
@@ -2881,7 +2975,7 @@ impl Pages<'_> {
 
     /// Back the parts chosen up into `place`. An install still stopping may
     /// yet write; a backup waits for it.
-    fn back_up(&mut self, parts: [bool; 4], place: Place, compress: bool, verify: bool, now: u64) -> Result<()> {
+    fn back_up(&mut self, parts: [bool; 5], place: Place, compress: bool, verify: bool, now: u64) -> Result<()> {
         ensure!(self.backuper.is_none(), "a backup or restore is under way already");
         if self.installer.is_some() {
             self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
@@ -2899,7 +2993,7 @@ impl Pages<'_> {
         let made = unix_now()?;
         let task = backup::BackupTask {
             parts,
-            stamp: skyward_ui::fmt::stamp(made, self.app.state.time_zone),
+            stamp: skyward_ui::fmt::stamp(made, self.app.state.zone()),
             into,
             ownership,
             compress,
@@ -2908,8 +3002,9 @@ impl Pages<'_> {
             made,
             device: self.cfg.device.codename.clone(),
             system: self.info.os_version.clone(),
+            android: self.info.android.clone(),
             efs: self.cfg.backup.efs.clone(),
-            skipped: backup::data_skipped(&self.cfg.backup.data_skipped),
+            skipped: self.cfg.backup.data_skipped.clone(),
         };
         self.backuper = Some(backup::Worker::start(backup::Task::Backup(task))?);
         self.app.backup_started(false, place, verify);
@@ -2918,7 +3013,7 @@ impl Pages<'_> {
 
     /// Restore the parts chosen of the backup `name` in `place`. An install
     /// still stopping may yet write; a restore waits for it.
-    fn restore(&mut self, place: Place, name: &str, parts: [bool; 4], now: u64) -> Result<()> {
+    fn restore(&mut self, place: Place, name: &str, parts: [bool; 5], now: u64) -> Result<()> {
         ensure!(self.backuper.is_none(), "a backup or restore is under way already");
         if self.installer.is_some() {
             self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
@@ -2928,7 +3023,8 @@ impl Pages<'_> {
             folder: backups_in(place).join(name),
             parts,
             device: self.cfg.device.codename.clone(),
-            skipped: backup::data_skipped(&self.cfg.backup.data_skipped),
+            android: self.info.android.clone(),
+            skipped: self.cfg.backup.data_skipped.clone(),
             detach: detach(self.programs.to_vec()),
         };
         self.backuper = Some(backup::Worker::start(backup::Task::Restore(task))?);
@@ -2991,7 +3087,7 @@ impl Pages<'_> {
     fn file_transfer(&mut self, on: bool, now: u64) -> Result<()> {
         let rests = !self.fastboot && !self.sideloading;
         match (on, self.transfer.take()) {
-            (true, None) => match Transfer::start(self.cfg, &self.info, self.app.state.time_zone) {
+            (true, None) => match Transfer::start(self.cfg, &self.info, self.app.state.zone()) {
                 Ok(t) => {
                     self.transfer = Some(t);
                     if rests

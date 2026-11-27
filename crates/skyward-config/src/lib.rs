@@ -110,6 +110,11 @@ pub struct Wlan {
     /// what tells a platform driver it may start the chip.
     #[serde(default)]
     pub writes: Vec<Write>,
+    /// What is written when the WLAN is put away, each value to its file:
+    /// the switch above set back, so that the driver stops the chip rather
+    /// than leaving it running for whatever the phone boots next.
+    #[serde(default)]
+    pub release: Vec<Write>,
     /// Files the driver asks the kernel's firmware loader for that are not
     /// where the loader looks in a recovery.
     #[serde(default)]
@@ -158,9 +163,29 @@ pub struct Firmware {
     /// of `partition`.
     pub path: String,
     /// A partition the recovery does not keep mounted, which is mounted
-    /// read-only while the file is read.
+    /// read-only while the file is read; one it already has mounted is used
+    /// where it is.
     #[serde(default)]
     pub partition: Option<String>,
+    /// Whether the phone may be without the file, as it is without the
+    /// MAC address until its own system has written one into the folder
+    /// its init makes for it: the driver then starts without the file, as
+    /// it does in the phone's own system. Any other failure to read it
+    /// still ends bringing the WLAN up.
+    #[serde(default)]
+    pub optional: bool,
+    /// Values to give the file's parser, replacing a value it already has
+    /// or added before its `END` marker.
+    #[serde(default)]
+    pub settings: Vec<Setting>,
+}
+
+/// A value in a firmware configuration file, such as how long a driver
+/// waits for userspace to bring its interface up.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Setting {
+    pub name: String,
+    pub value: String,
 }
 
 /// The phone maker's update server, which the stock updater asks about the
@@ -215,6 +240,12 @@ pub struct Haptics {
     /// tenths of a hertz whatever its label.
     pub resonance: String,
     pub strength: Strength,
+    /// Whether the strength goes into the samples made, each made that
+    /// share of itself and played at the driver's full magnitude, on
+    /// phones whose driver plays samples at only two strengths whatever
+    /// magnitude between none and the full one it is given.
+    #[serde(default)]
+    pub scale_samples: bool,
 }
 
 /// How strongly the click plays, each as a share of the most its waveform
@@ -598,6 +629,18 @@ impl DeviceConfig {
                     }
                     None => ensure!(path.is_absolute(), "[wlan] firmware: {} is not an absolute path", file.path),
                 }
+                for setting in &file.settings {
+                    ensure!(
+                        !setting.name.is_empty() && setting.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                        "[wlan] firmware: {:?} is not a setting's name",
+                        setting.name
+                    );
+                    ensure!(
+                        !setting.value.contains(['\n', '\r']),
+                        "[wlan] firmware: {} is set over more than one line",
+                        setting.name
+                    );
+                }
             }
         }
         Ok(cfg)
@@ -643,6 +686,16 @@ mod tests {
         let haptics = cfg.haptics.expect("the 13 Ultra has a motor");
         assert_eq!((haptics.click, haptics.resonance.as_str()), (Some(0), "/sys/class/qcom-haptics/lra_frequency_hz"));
         assert_eq!(haptics.strength, Strength { lightest: 0.5, strongest: 1.0 });
+        assert!(!haptics.scale_samples, "its strength is the magnitude its driver is given");
+    }
+
+    #[test]
+    fn socrates_clicks_with_samples_made_as_strong_as_the_slider_says() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/socrates.toml")).unwrap();
+        let haptics = cfg.haptics.expect("the K60 Pro has a motor");
+        assert_eq!((haptics.click, haptics.resonance.as_str()), (None, "/sys/class/qcom-haptics/lra_frequency_hz"));
+        assert_eq!(haptics.strength, Strength { lightest: 0.15, strongest: 1.0 });
+        assert!(haptics.scale_samples, "its driver plays samples at two strengths alone");
     }
 
     #[test]
@@ -785,10 +838,11 @@ mod tests {
             (include_str!("../../../devices/athens.toml"), "OS4.0.4.0.XPICNXM"),
             (include_str!("../../../devices/fuxi.toml"), "OS3.0.309.0.WMCCNXM"),
             (include_str!("../../../devices/nuwa.toml"), "OS3.0.312.0.WMBCNXM"),
+            (include_str!("../../../devices/socrates.toml"), "OS3.0.304.0.WMKCNXM"),
             (include_str!("../../../devices/houji.toml"), "OS3.0.307.0.WNCCNXM"),
             (include_str!("../../../devices/shennong.toml"), "OS3.0.309.0.WNBCNXM"),
             (include_str!("../../../devices/aurora.toml"), "OS3.0.308.0.WNACNXM"),
-            (include_str!("../../../devices/dada.toml"), "OS3.0.307.0.WOCCNXM"),
+            (include_str!("../../../devices/dada.toml"), "OS4.0.4.0.XOCCNXM"),
             (include_str!("../../../devices/haotian.toml"), "OS3.0.309.0.WOBCNXM"),
             (include_str!("../../../devices/xuanyuan.toml"), "OS3.0.314.0.WOACNXM"),
             (include_str!("../../../devices/byron.toml"), "OS3.0.310.0.WAFCNXM"),
@@ -929,11 +983,42 @@ mod tests {
         let with = |file: &str| DeviceConfig::parse(&format!("{base}firmware = [{file}]\n"));
         assert!(with("{ name = \"wlan/a.ini\", path = \"/vendor/etc/a.ini\" }").is_ok());
         assert!(with("{ name = \"wlan/mac.bin\", partition = \"persist\", path = \"kiwi/mac.bin\" }").is_ok());
+        assert!(with("{ name = \"wlan/a.ini\", path = \"/vendor/etc/a.ini\", settings = [{ name = \"wait\", value = \"0\" }] }").is_ok());
         assert!(with("{ name = \"/etc/firmware/a.ini\", path = \"/vendor/etc/a.ini\" }").is_err());
         assert!(with("{ name = \"../a.ini\", path = \"/vendor/etc/a.ini\" }").is_err());
         assert!(with("{ name = \"a.ini\", path = \"vendor/etc/a.ini\" }").is_err());
         assert!(with("{ name = \"mac.bin\", partition = \"persist\", path = \"/kiwi/mac.bin\" }").is_err());
         assert!(with("{ name = \"mac.bin\", partition = \"by-name/persist\", path = \"mac.bin\" }").is_err());
+        let file = |file: &str| with(file).unwrap().wlan.unwrap().firmware.remove(0);
+        assert!(!file("{ name = \"wlan/a.ini\", path = \"/vendor/etc/a.ini\" }").optional, "a phone has each file unless it is said it may not");
+        assert!(file("{ name = \"wlan/mac.bin\", partition = \"persist\", path = \"kiwi/mac.bin\", optional = true }").optional);
+        assert!(with("{ name = \"wlan/a.ini\", path = \"/vendor/a.ini\", settings = [{ name = \"a=b\", value = \"0\" }] }").is_err());
+        assert!(with("{ name = \"wlan/a.ini\", path = \"/vendor/a.ini\", settings = [{ name = \"wait\", value = \"two\\nlines\" }] }").is_err());
+    }
+
+    #[test]
+    fn socrates_brings_its_wlan_up_without_a_mac_address_in_persist() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/socrates.toml")).unwrap();
+        let ishtar = DeviceConfig::parse(include_str!("../../../devices/ishtar.toml")).unwrap().wlan.unwrap();
+        let wlan = cfg.wlan.expect("the K60 Pro's WLAN is described");
+        let [settings, address] = &wlan.firmware[..] else { panic!("its settings and its MAC address") };
+        assert!(!settings.optional, "the driver does not start without its settings");
+        assert_eq!((address.partition.as_deref(), address.path.as_str(), address.optional), (Some("persist"), "kiwi_v2/wlan_mac.bin", true));
+        let required = Wlan { firmware: vec![settings.clone(), Firmware { optional: false, ..address.clone() }], ..wlan.clone() };
+        assert_eq!(required, ishtar, "the 13 Ultra's chip, driven the same");
+        assert_eq!(cfg.update.expect("its update server is known").server, "https://update.miui.com/updates/miotaV3.php");
+    }
+
+    #[test]
+    fn dada_waits_for_the_recovery_to_start_its_supplicant() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/dada.toml")).unwrap();
+        let wlan = cfg.wlan.expect("the phone's WLAN is described");
+        let settings = wlan.firmware.iter().filter(|f| f.name.ends_with("WCNSS_qcom_cfg.ini")).flat_map(|f| &f.settings).collect::<Vec<_>>();
+        assert!(!settings.is_empty(), "its Peach driver is told to wait");
+        assert!(
+            settings.iter().all(|s| s.name == "gInterfaceChangeWait" && s.value == "0"),
+            "the chip does not power down before wpa_supplicant opens its interface"
+        );
     }
 
     #[test]
